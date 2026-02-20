@@ -25,6 +25,7 @@ struct ParleyTextSystemState {
     font_context: FontContext,
     layout_context: LayoutContext<()>,
     fonts: Vec<LoadedFont>,
+    font_ids_by_loaded_font_key: HashMap<LoadedFontKey, Vec<FontId>>,
     font_selections: HashMap<Font, FontId>,
 }
 
@@ -35,9 +36,24 @@ struct LoadedFont {
     family_name: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct LoadedFontKey {
+    font_index: u32,
+    byte_len: usize,
+    byte_hash: u64,
+}
+
 impl LoadedFont {
     fn font_ref(&self) -> Option<skrifa::FontRef<'_>> {
         skrifa::FontRef::from_index(self.font_data.as_slice(), self.font_index).ok()
+    }
+}
+
+fn loaded_font_key(font_data: &[u8], font_index: u32) -> LoadedFontKey {
+    LoadedFontKey {
+        font_index,
+        byte_len: font_data.len(),
+        byte_hash: seahash::hash(font_data),
     }
 }
 
@@ -55,6 +71,7 @@ impl ParleyTextSystem {
             font_context,
             layout_context,
             fonts: Vec::new(),
+            font_ids_by_loaded_font_key: HashMap::default(),
             font_selections: HashMap::default(),
         }))
     }
@@ -358,10 +375,7 @@ impl PlatformTextSystem for ParleyTextSystem {
             for item in line.items() {
                 if let parley::layout::PositionedLayoutItem::GlyphRun(glyph_run) = item {
                     let parley_run = glyph_run.run();
-                    let font_id = font_id_from_parley_font(
-                        parley_run.font(),
-                        &mut state_ref.fonts,
-                    );
+                    let font_id = font_id_from_parley_font(parley_run.font(), state_ref);
                     let is_emoji = state_ref.fonts.get(font_id.0).is_some_and(|f| f.is_emoji);
 
                     let mut glyphs = Vec::new();
@@ -414,19 +428,14 @@ impl PlatformTextSystem for ParleyTextSystem {
 /// won't be in our loaded_fonts vec yet — register it on the fly.
 fn font_id_from_parley_font(
     parley_font: &parley::FontData,
-    loaded_fonts: &mut Vec<LoadedFont>,
+    state: &mut ParleyTextSystemState,
 ) -> FontId {
     let parley_data = parley_font.data.data();
     let parley_index = parley_font.index;
+    let key = loaded_font_key(parley_data, parley_index);
 
-    // Check if we already have this font loaded (by data pointer + index)
-    for (idx, loaded) in loaded_fonts.iter().enumerate() {
-        if loaded.font_index == parley_index
-            && loaded.font_data.len() == parley_data.len()
-            && loaded.font_data.as_ptr() == parley_data.as_ptr()
-        {
-            return FontId(idx);
-        }
+    if let Some(existing_font_id) = state.find_loaded_font_id(key, parley_data) {
+        return existing_font_id;
     }
 
     // Parley fell back to a font we haven't seen — register it now.
@@ -449,50 +458,73 @@ fn font_id_from_parley_font(
         })
         .unwrap_or_else(|| "Unknown".to_string());
 
-    let font_id = FontId(loaded_fonts.len());
-    loaded_fonts.push(LoadedFont {
+    state.register_loaded_font(LoadedFont {
         font_data,
         font_index: parley_index,
         is_emoji,
         family_name,
-    });
-    font_id
+    })
 }
 
 impl ParleyTextSystemState {
+    fn find_loaded_font_id(&self, key: LoadedFontKey, font_data: &[u8]) -> Option<FontId> {
+        let font_ids = self.font_ids_by_loaded_font_key.get(&key)?;
+        font_ids.iter().copied().find(|font_id| {
+            self.fonts.get(font_id.0).is_some_and(|loaded_font| {
+                loaded_font.font_index == key.font_index
+                    && loaded_font.font_data.len() == key.byte_len
+                    && loaded_font.font_data.as_slice() == font_data
+            })
+        })
+    }
+
+    fn register_loaded_font(&mut self, loaded_font: LoadedFont) -> FontId {
+        let font_id = FontId(self.fonts.len());
+        let key = loaded_font_key(loaded_font.font_data.as_slice(), loaded_font.font_index);
+        self.fonts.push(loaded_font);
+        self.font_ids_by_loaded_font_key
+            .entry(key)
+            .or_default()
+            .push(font_id);
+        font_id
+    }
+
     fn resolve_font(&mut self, font: &Font) -> Result<FontId> {
         let family_name =
             crate::text_system::font_name_with_fallbacks(&font.family, DEFAULT_FONT_FAMILY);
 
-        // Query fontique for matching fonts
-        let mut query = self
-            .font_context
-            .collection
-            .query(&mut self.font_context.source_cache);
+        let result = {
+            // Query fontique for matching fonts
+            let mut query = self
+                .font_context
+                .collection
+                .query(&mut self.font_context.source_cache);
 
-        let fontique_style = match font.style {
-            FontStyle::Normal => parley::fontique::FontStyle::Normal,
-            FontStyle::Italic => parley::fontique::FontStyle::Italic,
-            FontStyle::Oblique => parley::fontique::FontStyle::Oblique(None),
+            let fontique_style = match font.style {
+                FontStyle::Normal => parley::fontique::FontStyle::Normal,
+                FontStyle::Italic => parley::fontique::FontStyle::Italic,
+                FontStyle::Oblique => parley::fontique::FontStyle::Oblique(None),
+            };
+
+            // set_families accepts anything that converts Into<QueryFamily>,
+            // &str implements From<&str> for QueryFamily::Named
+            query.set_families([family_name]);
+            query.set_attributes(parley::fontique::Attributes::new(
+                parley::fontique::FontWidth::default(),
+                fontique_style,
+                parley::fontique::FontWeight::new(font.weight.0),
+            ));
+
+            // Use matches_with callback to get the first matching font
+            let mut result: Option<(Arc<Vec<u8>>, u32)> = None;
+            query.matches_with(|query_font| {
+                let font_data = Arc::new(query_font.blob.data().to_vec());
+                let font_index = query_font.index;
+                result = Some((font_data, font_index));
+                parley::fontique::QueryStatus::Stop
+            });
+            result
         };
-
-        // set_families accepts anything that converts Into<QueryFamily>,
-        // &str implements From<&str> for QueryFamily::Named
-        query.set_families([family_name]);
-        query.set_attributes(parley::fontique::Attributes::new(
-            parley::fontique::FontWidth::default(),
-            fontique_style,
-            parley::fontique::FontWeight::new(font.weight.0),
-        ));
-
-        // Use matches_with callback to get the first matching font
-        let mut result: Option<(Arc<Vec<u8>>, u32)> = None;
-        query.matches_with(|query_font| {
-            let font_data = Arc::new(query_font.blob.data().to_vec());
-            let font_index = query_font.index;
-            result = Some((font_data, font_index));
-            parley::fontique::QueryStatus::Stop
-        });
 
         match result {
             Some((font_data, font_index)) => {
@@ -518,13 +550,19 @@ impl ParleyTextSystemState {
                 // Detect emoji font by checking for color tables
                 let is_emoji = detect_emoji_font(&font_data, font_index);
 
-                let font_id = FontId(self.fonts.len());
-                self.fonts.push(LoadedFont {
-                    font_data,
-                    font_index,
-                    is_emoji,
-                    family_name: family_name.to_string(),
-                });
+                let key = loaded_font_key(font_data.as_slice(), font_index);
+                let font_id = if let Some(existing_font_id) =
+                    self.find_loaded_font_id(key, font_data.as_slice())
+                {
+                    existing_font_id
+                } else {
+                    self.register_loaded_font(LoadedFont {
+                        font_data,
+                        font_index,
+                        is_emoji,
+                        family_name: family_name.to_string(),
+                    })
+                };
                 self.font_selections.insert(font.clone(), font_id);
                 Ok(font_id)
             }
