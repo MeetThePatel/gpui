@@ -25,6 +25,7 @@ struct ParleyTextSystemState {
     font_context: FontContext,
     layout_context: LayoutContext<()>,
     fonts: Vec<LoadedFont>,
+    font_ids_by_loaded_font_ptr_key: HashMap<LoadedFontPtrKey, FontId>,
     font_ids_by_loaded_font_key: HashMap<LoadedFontKey, Vec<FontId>>,
     font_selections: HashMap<Font, FontId>,
 }
@@ -43,6 +44,13 @@ struct LoadedFontKey {
     byte_hash: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct LoadedFontPtrKey {
+    font_index: u32,
+    byte_len: usize,
+    byte_ptr: usize,
+}
+
 impl LoadedFont {
     fn font_ref(&self) -> Option<skrifa::FontRef<'_>> {
         skrifa::FontRef::from_index(self.font_data.as_slice(), self.font_index).ok()
@@ -54,6 +62,14 @@ fn loaded_font_key(font_data: &[u8], font_index: u32) -> LoadedFontKey {
         font_index,
         byte_len: font_data.len(),
         byte_hash: seahash::hash(font_data),
+    }
+}
+
+fn loaded_font_ptr_key(font_data: &[u8], font_index: u32) -> LoadedFontPtrKey {
+    LoadedFontPtrKey {
+        font_index,
+        byte_len: font_data.len(),
+        byte_ptr: font_data.as_ptr() as usize,
     }
 }
 
@@ -71,6 +87,7 @@ impl ParleyTextSystem {
             font_context,
             layout_context,
             fonts: Vec::new(),
+            font_ids_by_loaded_font_ptr_key: HashMap::default(),
             font_ids_by_loaded_font_key: HashMap::default(),
             font_selections: HashMap::default(),
         }))
@@ -432,9 +449,17 @@ fn font_id_from_parley_font(
 ) -> FontId {
     let parley_data = parley_font.data.data();
     let parley_index = parley_font.index;
+    let ptr_key = loaded_font_ptr_key(parley_data, parley_index);
+    if let Some(existing_font_id) = state.font_ids_by_loaded_font_ptr_key.get(&ptr_key).copied() {
+        return existing_font_id;
+    }
+
     let key = loaded_font_key(parley_data, parley_index);
 
     if let Some(existing_font_id) = state.find_loaded_font_id(key, parley_data) {
+        state
+            .font_ids_by_loaded_font_ptr_key
+            .insert(ptr_key, existing_font_id);
         return existing_font_id;
     }
 
@@ -480,8 +505,10 @@ impl ParleyTextSystemState {
 
     fn register_loaded_font(&mut self, loaded_font: LoadedFont) -> FontId {
         let font_id = FontId(self.fonts.len());
+        let ptr_key = loaded_font_ptr_key(loaded_font.font_data.as_slice(), loaded_font.font_index);
         let key = loaded_font_key(loaded_font.font_data.as_slice(), loaded_font.font_index);
         self.fonts.push(loaded_font);
+        self.font_ids_by_loaded_font_ptr_key.insert(ptr_key, font_id);
         self.font_ids_by_loaded_font_key
             .entry(key)
             .or_default()
